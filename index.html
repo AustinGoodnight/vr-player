@@ -77,8 +77,10 @@
 
   <div class="card">
     <div class="row"><span>Sharpening</span><input type="range" id="sharp" min="0" max="1" step="0.05"><span class="val" id="sharpV"></span></div>
+    <div class="row"><span>VR menu</span>
+      <div class="seg" id="menuDir"><button data-v="up">Up</button><button data-v="down">Down</button><button data-v="left">Left</button><button data-v="right">Right</button></div></div>
     <div class="row"><label class="chk"><input type="checkbox" id="dwell"> Select in-VR menu items by holding your gaze</label></div>
-    <div class="hint">In VR, <b>look up</b> to open the controls: skim the timeline, skip, and adjust the view and sharpening. Point the dot at an item, then tap (or hold your gaze). Look back down to close.</div>
+    <div class="hint">In VR, <b class="mdir">look up</b> to open the controls: skim the timeline, skip, and adjust the view and sharpening. Point the dot at an item, then tap (or hold your gaze). Look back to close.</div>
   </div>
 
   <div class="card">
@@ -101,7 +103,7 @@
   </div>
 
   <button class="big" id="go" disabled>Enter VR</button>
-  <div class="hint">In VR: <b>look up</b> = controls · <b>tap</b> = play/pause · <b>double-tap</b> = recenter · <b>Back</b> = this menu.<br>Drag the preview behind this menu to look around.</div>
+  <div class="hint">In VR: <b class="mdir">look up</b> = controls · <b>tap</b> = play/pause · <b>double-tap</b> = recenter · <b>Back</b> = this menu.<br>Drag the preview behind this menu to look around.</div>
  </div>
 </div>
 
@@ -112,7 +114,7 @@ THREE.ColorManagement.enabled = false; // pass video pixels straight through, no
 const $ = id => document.getElementById(id);
 
 // ---------- settings ----------
-const DEFAULTS = { proj: '180', stereo: 'sbs', swap: false, fov: 90, k1: 0.25, sp: 0, fishFov: 190, sharp: 0, dwell: true };
+const DEFAULTS = { proj: '180', stereo: 'sbs', swap: false, fov: 90, k1: 0.25, sp: 0, fishFov: 190, sharp: 0, dwell: true, menuDir: 'up' };
 let S = { ...DEFAULTS };
 try { Object.assign(S, JSON.parse(localStorage.getItem('cbvr') || '{}')); } catch {}
 const save = () => { try { localStorage.setItem('cbvr', JSON.stringify(S)); } catch {} };
@@ -397,7 +399,10 @@ function togglePlay() {
 
 // ---------- in-VR look-up menu (gaze pointer; select by tap or by holding your gaze) ----------
 const PW = 1024, PH = 704, PANEL_W = 2.4, PANEL_H = PANEL_W * PH / PW, PANEL_D = 3;
-const OPEN_PITCH = 50, CLOSE_PITCH = 38, PANEL_PITCH = 62;  // degrees above the horizon
+// degrees toward the menu side: open past `open`, close back inside `close`, panel centered at `center`
+const MENU_ANG = { vert: { open: 50, close: 38, center: 62 }, side: { open: 65, close: 50, center: 80 } };
+const isSide = () => S.menuDir === 'left' || S.menuDir === 'right';
+const CLOSE_WORD = { up: 'look down', down: 'look up', left: 'look right', right: 'look left' };
 const DWELL_MS = 1000, DWELL_SEEK_MS = 1400, REPEAT_MS = 350;
 const pc = document.createElement('canvas'); pc.width = PW; pc.height = PH;
 const pg = pc.getContext('2d');
@@ -440,8 +445,10 @@ function hitTest(x, y) {
     return { id: r.id, pos: r.id === 'timeline' ? Math.max(0, Math.min(1, (x - BAR.x) / BAR.w)) : 0 };
   return null;
 }
-function placePanel() { // world-locked above the current gaze direction
-  const yaw = Math.atan2(-fwd.x, -fwd.z), p = PANEL_PITCH * Math.PI / 180;
+function placePanel() { // world-locked: above/below the current gaze, or at a fixed angle left/right of forward
+  const D2R = Math.PI / 180, side = isSide(), c = (side ? MENU_ANG.side : MENU_ANG.vert).center * D2R;
+  const yaw = side ? (S.menuDir === 'left' ? c : -c) : Math.atan2(-fwd.x, -fwd.z);
+  const p = side ? 0 : S.menuDir === 'down' ? -c : c;
   panel.position.set(-Math.sin(yaw) * Math.cos(p), Math.sin(p), -Math.cos(yaw) * Math.cos(p)).multiplyScalar(PANEL_D);
   panel.lookAt(ORIGIN);
 }
@@ -479,11 +486,16 @@ function act(id, pos) {
 function updateMenu(now) {
   fwd.set(0, 0, -1).applyQuaternion(qHead);
   const pitch = Math.asin(Math.max(-1, Math.min(1, fwd.y))) * 180 / Math.PI;
+  const yaw = Math.atan2(-fwd.x, -fwd.z) * 180 / Math.PI; // + = left of forward
+  // how far the gaze has turned toward the menu side (yaw is ignored when looking steeply up/down)
+  const ang = S.menuDir === 'down' ? -pitch : S.menuDir === 'left' ? (Math.abs(pitch) < 50 ? yaw : 0)
+            : S.menuDir === 'right' ? (Math.abs(pitch) < 50 ? -yaw : 0) : pitch;
+  const A = isSide() ? MENU_ANG.side : MENU_ANG.vert;
   if (!menuOpen) {
-    if (pitch > OPEN_PITCH) { if (!downSince) downSince = now; else if (now - downSince > 300) openMenu(); }
+    if (ang > A.open) { if (!downSince) downSince = now; else if (now - downSince > 300) openMenu(); }
     else downSince = 0;
     if (!menuOpen) return;
-  } else if (pitch < CLOSE_PITCH) { closeMenu(); return; }
+  } else if (ang < A.close) { closeMenu(); return; }
   if (replace) { replace = false; placePanel(); }
 
   reticle.position.copy(fwd).multiplyScalar(PANEL_D - 0.1); reticle.quaternion.copy(qHead);
@@ -507,7 +519,7 @@ function updateMenu(now) {
 
   const fl = flash && now - flash.t < 160 ? flash.id : '';
   const sig = [hov, hov === 'timeline' ? Math.round(hovPos * 400) : -1, Math.floor(video.currentTime), video.paused, fl,
-    S.fov, S.k1, S.sp, S.sharp, S.swap, S.proj, S.stereo, S.dwell].join();
+    S.fov, S.k1, S.sp, S.sharp, S.swap, S.proj, S.stereo, S.dwell, S.menuDir].join();
   if (sig !== panelSig) { panelSig = sig; drawPanel(fl); ptex.needsUpdate = true; }
 }
 
@@ -548,7 +560,7 @@ function drawPanel(fl) {
     }
   }
   g.font = `28px ${F}`; g.fillStyle = '#8a8a8a'; g.textAlign = 'center';
-  g.fillText((S.dwell ? 'Tap, or hold your gaze, to select' : 'Tap to select') + ' · look down to close', PW / 2, 662);
+  g.fillText((S.dwell ? 'Tap, or hold your gaze, to select' : 'Tap to select') + ` · ${CLOSE_WORD[S.menuDir]} to close`, PW / 2, 662);
 }
 
 // ---------- render loop ----------
@@ -598,7 +610,7 @@ renderer.setAnimationLoop(render);
 
 // ---------- UI ----------
 function syncUI() {
-  for (const [id, key] of [['proj', 'proj'], ['stereo', 'stereo']])
+  for (const [id, key] of [['proj', 'proj'], ['stereo', 'stereo'], ['menuDir', 'menuDir']])
     for (const b of $(id).children) b.classList.toggle('on', b.dataset.v === S[key]);
   $('swap').checked = S.swap;
   $('fishRow').style.display = S.proj === 'fisheye' ? '' : 'none';
@@ -608,7 +620,12 @@ function syncUI() {
   $('sp').value = S.sp; $('spV').textContent = (+S.sp).toFixed(3);
   $('sharp').value = S.sharp; $('sharpV').textContent = Math.round(S.sharp * 100) + '%';
   $('dwell').checked = S.dwell;
+  for (const el of document.querySelectorAll('.mdir')) el.textContent = 'look ' + S.menuDir;
 }
+$('menuDir').addEventListener('click', e => {
+  const v = e.target.dataset && e.target.dataset.v; if (!v) return;
+  S.menuDir = v; save(); syncUI();
+});
 for (const [id, key] of [['proj', 'proj'], ['stereo', 'stereo']]) {
   $(id).addEventListener('click', e => {
     const v = e.target.dataset && e.target.dataset.v; if (!v) return;
