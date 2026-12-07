@@ -81,6 +81,8 @@
   </div>
 
   <div class="card">
+    <div class="row"><span>Surround light</span><input type="range" id="amb" min="0" max="1" step="0.05"><span class="val" id="ambV"></span></div>
+    <div class="hint" style="margin-top:0">Past the video's edge, the edge pixels stretch outward, blur, and settle on the video's average colour at this brightness (0 = fade to black).</div>
     <div class="row"><span>Sharpening</span><input type="range" id="sharp" min="0" max="1" step="0.05"><span class="val" id="sharpV"></span></div>
     <div class="row"><span>VR menu</span>
       <div class="seg" id="menuDir"><button data-v="up">Up</button><button data-v="down">Down</button><button data-v="left">Left</button><button data-v="right">Right</button></div></div>
@@ -119,7 +121,7 @@ THREE.ColorManagement.enabled = false; // pass video pixels straight through, no
 const $ = id => document.getElementById(id);
 
 // ---------- settings ----------
-const DEFAULTS = { proj: '180', stereo: 'sbs', swap: false, fov: 90, k1: 0.25, sp: 0, fishFov: 190, screenDeg: 70, sharp: 0, depth: 0.5, depthMode: 'fake', dwell: true, menuDir: 'up' };
+const DEFAULTS = { proj: '180', stereo: 'sbs', swap: false, fov: 90, k1: 0.25, sp: 0, fishFov: 190, screenDeg: 70, amb: 0.4, sharp: 0, depth: 0.5, depthMode: 'fake', dwell: true, menuDir: 'up' };
 let S = { ...DEFAULTS };
 try { Object.assign(S, JSON.parse(localStorage.getItem('cbvr') || '{}')); } catch {}
 const save = () => { try { localStorage.setItem('cbvr', JSON.stringify(S)); } catch {} };
@@ -188,6 +190,10 @@ video.addEventListener('loadeddata', () => { needDraw = true; });
 meshL.layers.set(1); meshR.layers.set(2);
 meshL.rotation.y = meshR.rotation.y = -Math.PI / 2; // put the image center straight ahead (-Z)
 scene.add(meshL, meshR);
+// Screen mode's surround (glow all around the screen), drawn before the screen with the same per-eye materials
+const surL = new THREE.Mesh(new THREE.BufferGeometry(), matL), surR = new THREE.Mesh(new THREE.BufferGeometry(), matR);
+surL.layers.set(1); surR.layers.set(2); surL.renderOrder = surR.renderOrder = -1; surL.frustumCulled = surR.frustumCulled = false;
+scene.add(surL, surR);
 
 // ---------- fake 3D for mono video: a fixed depth guess, turned into a horizontal shift between the eyes ----------
 const FAKE_MAX_DEG = 1.2; // per-eye shift at full depth and the nearest point (both eyes together: 2.4°)
@@ -207,16 +213,19 @@ const AI = { model: null, loading: null, T: null, backend: '', long: 196, runnin
 const depthTex = new THREE.DataTexture(new Uint8Array(1), 1, 1, THREE.RedFormat, THREE.UnsignedByteType);
 depthTex.minFilter = depthTex.magFilter = THREE.LinearFilter; depthTex.unpackAlignment = 1; depthTex.needsUpdate = true;
 const ampU = [{ value: 0 }, { value: 0 }];
-// ---------- edge glow: past the picture's edge, stretch the edge pixels outward, blur them more and more, then fade to black ----------
-const GLOW_DEG = 60;     // degrees past the edge over which the glow fades to black (after a short full-brightness stretch)
-const GW = 64;           // width of the small per-eye downsampled frame used for the blurred part
+// ---------- edge glow: past the picture's edge, stretch the edge pixels outward, blur them more and more,
+// and settle on the video's average colour, dimmed to the "Surround light" level ----------
+// Each eye's picture is shrunk on the GPU in steps: 256 → 64 → 16 → 4 → 1 px wide. Further from the edge we read a smaller
+// level, so the blur grows smoothly with no ghost copies; the 1-px level is the average colour of the whole frame.
+const LEVELS = [256, 64, 16, 4, 1];
 const rtGlowOpts = { depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter };
-const glowRT = [new THREE.WebGLRenderTarget(GW, 36, rtGlowOpts), new THREE.WebGLRenderTarget(GW, 36, rtGlowOpts)];
-const glowU = [{ value: glowRT[0].texture }, { value: glowRT[1].texture }];
+const glowRT = [0, 1].map(() => LEVELS.map(w => new THREE.WebGLRenderTarget(w, 1, rtGlowOpts)));
+const glowU = [0, 1].map(e => [1, 2, 3, 4].map(l => ({ value: glowRT[e][l].texture }))); // 64, 16, 4, avg
 const packU = [{ value: new THREE.Vector4(1, 1, 0, 0) }, { value: new THREE.Vector4(1, 1, 0, 0) }]; // eye picture → texture uv: xy scale, zw offset
-const glowShared = { glowDeg: { value: new THREE.Vector2(180, 180) }, glowLen: { value: GLOW_DEG }, glowRound: { value: 0 } };
-const downMat = new THREE.ShaderMaterial({ // 4×4 box average of the eye's picture into a GW-wide target (done on the GPU)
-  uniforms: { src: { value: null }, pack: packU[0], texel: { value: new THREE.Vector2() } },
+const noPack = { value: new THREE.Vector4(1, 1, 0, 0) };
+const glowShared = { glowDeg: { value: new THREE.Vector2(180, 180) }, glowRound: { value: 0 }, amb: { value: 0.4 } };
+const downMat = new THREE.ShaderMaterial({ // 4×4 box average into the next smaller level
+  uniforms: { src: { value: null }, pack: noPack, texel: { value: new THREE.Vector2() } },
   vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
   fragmentShader: `uniform sampler2D src; uniform vec4 pack; uniform vec2 texel; varying vec2 vUv;
     void main(){ vec3 c = vec3(0.0);
@@ -236,43 +245,47 @@ function setPack() {
     else p.set(1, 0.5, 0, e ? 0 : 0.5); // top half = left eye
   }
 }
-function updateGlow(now, downCam) { // ~15×/s; cheap: two tiny GPU passes
+function updateGlow(now, downCam) { // ~15×/s; a handful of tiny GPU passes
   if (video.readyState < 2 || now - glowAt < 66) return;
   glowAt = now;
-  const gh = Math.max(8, Math.min(64, Math.round(GW / eyeAspect())));
-  const n = S.stereo === 'mono' ? 1 : 2;
+  const asp = eyeAspect(), n = S.stereo === 'mono' ? 1 : 2;
   for (let i = 0; i < n; i++) {
-    if (glowRT[i].height !== gh) glowRT[i].setSize(GW, gh);
-    downMat.uniforms.src.value = i ? matR.map : matL.map;
-    downMat.uniforms.pack = packU[i]; downMat.uniforms.texel.value.set(1 / GW, 1 / gh);
-    renderer.setRenderTarget(glowRT[i]); renderer.render(downScene, downCam);
+    let src = i ? matR.map : matL.map, pack = packU[i];
+    LEVELS.forEach((w, l) => {
+      const rt = glowRT[i][l], h = w === 1 ? 1 : Math.max(1, Math.round(w / asp));
+      if (rt.width !== w || rt.height !== h) rt.setSize(w, h);
+      downMat.uniforms.src.value = src; downMat.uniforms.pack = pack; downMat.uniforms.texel.value.set(1 / w, 1 / h);
+      renderer.setRenderTarget(rt); renderer.render(downScene, downCam);
+      src = rt.texture; pack = noPack;
+    });
   }
   renderer.setRenderTarget(null);
-  glowU[1].value = glowRT[n === 1 ? 0 : 1].texture;
+  for (let l = 0; l < 4; l++) glowU[1][l].value = glowRT[n === 1 ? 0 : 1][l + 1].texture;
 }
 
 [matL, matR].forEach((m, eye) => {
   m.onBeforeCompile = sh => {
-    sh.uniforms.depthMap = { value: depthTex }; sh.uniforms.depthAmp = ampU[eye]; sh.uniforms.glowMap = glowU[eye]; sh.uniforms.pack = packU[eye];
+    sh.uniforms.depthMap = { value: depthTex }; sh.uniforms.depthAmp = ampU[eye]; sh.uniforms.pack = packU[eye];
+    ['glow0', 'glow1', 'glow2', 'glowAvg'].forEach((k, l) => { sh.uniforms[k] = glowU[eye][l]; });
     Object.assign(sh.uniforms, glowShared);
     sh.vertexShader = sh.vertexShader
       .replace('#include <uv_pars_vertex>', '#include <uv_pars_vertex>\nattribute vec2 ouv; varying vec2 vOuv;')
       .replace('#include <uv_vertex>', '#include <uv_vertex>\nvOuv = ouv;');
-    // vOuv: this eye's picture coords, 0..1 inside the video, beyond that outside it
+    // vOuv: this eye's picture coords, 0..1 inside the video, beyond that outside it (scaled so glowDeg turns it into degrees)
     sh.fragmentShader = sh.fragmentShader
-      .replace('#include <map_pars_fragment>', '#include <map_pars_fragment>\nuniform sampler2D depthMap, glowMap; uniform float depthAmp, glowLen, glowRound; uniform vec2 glowDeg; uniform vec4 pack; varying vec2 vOuv;')
+      .replace('#include <map_pars_fragment>', '#include <map_pars_fragment>\nuniform sampler2D depthMap, glow0, glow1, glow2, glowAvg; uniform float depthAmp, glowRound, amb; uniform vec2 glowDeg; uniform vec4 pack; varying vec2 vOuv;')
       .replace('#include <map_fragment>', `
         vec2 gC; float gD;
         if (glowRound > 0.5) { vec2 c = vOuv - 0.5; float r = length(c); gC = 0.5 + c * (min(r, 0.499) / max(r, 1e-5)); gD = max(0.0, r - 0.5) * glowDeg.x; }
         else { gC = clamp(vOuv, 0.0, 1.0); gD = length((vOuv - gC) * glowDeg); }
         if (gD > 0.0) {
-          vec3 edge = texture2D(map, clamp(gC, 0.001, 0.999) * pack.xy + pack.zw).rgb; // the edge pixel, stretched straight out
-          float k = 0.02 + 0.2 * smoothstep(0.0, glowLen, gD);                         // blur radius grows with distance
-          vec3 bl = vec3(0.0);
-          for (int i = -2; i <= 2; i++) for (int j = -2; j <= 2; j++)
-            bl += texture2D(glowMap, clamp(gC + vec2(float(i), float(j)) * k * 0.5, 0.0, 1.0)).rgb;
-          vec3 col = mix(edge, bl / 25.0, smoothstep(1.0, 15.0, gD)); // sharp streaks for the first degrees, blurred by ~15°
-          diffuseColor = vec4(col * (1.0 - smoothstep(8.0, glowLen + 8.0, gD)), 1.0);
+          vec2 q = clamp(gC, 0.001, 0.999);
+          vec3 col = texture2D(map, q * pack.xy + pack.zw).rgb;              // the edge pixel, stretched straight out
+          col = mix(col, texture2D(glow0, q).rgb, smoothstep(0.5, 8.0, gD));  // then softer and softer…
+          col = mix(col, texture2D(glow1, q).rgb, smoothstep(6.0, 28.0, gD));
+          col = mix(col, texture2D(glow2, q).rgb, smoothstep(22.0, 55.0, gD));
+          col = mix(col, texture2D(glowAvg, vec2(0.5)).rgb, smoothstep(45.0, 90.0, gD)); // …until it's the frame's average colour
+          diffuseColor = vec4(col * mix(1.0, amb, smoothstep(2.0, 100.0, gD)), 1.0);
         } else {
           vec2 dUv = vMapUv; dUv.x += depthAmp * texture2D(depthMap, vMapUv).r; // AI depth: shift by this eye's amount × depth (1 = near)
           ${THREE.ShaderChunk.map_fragment.replace('texture2D( map, vMapUv )', 'texture2D( map, dUv )')}
@@ -393,15 +406,9 @@ const uSpan = () => S.proj === '360' ? 360 : S.proj === '180' ? 180 : S.proj ===
 function buildGeo(eye) {
   let g;
   const D2R = Math.PI / 180;
-  if (S.proj === 'screen') {
-    // a wide flat surround (±84° × ±80°), with vertices spaced evenly by angle; the picture is the middle w × h of it
+  if (S.proj === 'screen') { // just the picture; the glow around it is the surround sphere (buildSurround)
     const w = 2 * SCREEN_D * Math.tan(S.screenDeg / 2 * D2R), h = w / eyeAspect();
-    g = new THREE.PlaneGeometry(2, 2, 168, 100);
-    const pos = g.attributes.position, uv0 = g.attributes.uv;
-    for (let i = 0; i < pos.count; i++) {
-      const x = SCREEN_D * Math.tan(pos.getX(i) * 84 * D2R), y = SCREEN_D * Math.tan(pos.getY(i) * 80 * D2R);
-      pos.setXY(i, x, y); uv0.setXY(i, x / w + 0.5, y / h + 0.5);
-    }
+    g = new THREE.PlaneGeometry(w, h, 64, 36);
     g.translate(0, 0, -SCREEN_D);
     glowShared.glowDeg.value.set(S.screenDeg, 2 * Math.atan(h / 2 / SCREEN_D) / D2R);
   } else {
@@ -433,8 +440,12 @@ function buildGeo(eye) {
       uv.setX(i, u + amp * fakeDepth(Math.max(0, Math.min(1, u)), Math.max(0, Math.min(1, v))));
     }
   }
-  const e = S.swap ? 1 - eye : eye; // 0 = left eye
   g.setAttribute('ouv', ouv);
+  packUv(uv, eye);
+  return g;
+}
+function packUv(uv, eye) { // eye picture coords → coords in the (possibly side-by-side / top-bottom) video texture
+  const e = S.swap ? 1 - eye : eye; // 0 = left eye
   if (!split) for (let i = 0; i < uv.count; i++) { // in split mode each eye already has its own cropped texture
     let u = uv.getX(i), v = uv.getY(i);
     if (S.stereo === 'sbs') u = u * 0.5 + (e ? 0.5 : 0);
@@ -442,6 +453,26 @@ function buildGeo(eye) {
     uv.setXY(i, u, v);
   }
   uv.needsUpdate = true;
+}
+// Screen mode: a sphere around you (at the screen's distance) that carries the glow. Its picture coords are set so that
+// (coords − edge) × glowDeg is the angle in degrees from the screen's edge; the part behind the screen is never seen.
+function buildSurround(eye) {
+  const D2R = Math.PI / 180, W = S.screenDeg, w = 2 * SCREEN_D * Math.tan(W / 2 * D2R), h = w / eyeAspect();
+  const H = 2 * Math.atan(h / 2 / SCREEN_D) / D2R;
+  const g = new THREE.SphereGeometry(SCREEN_D, 128, 64);
+  g.scale(-1, 1, 1);
+  const pos = g.attributes.position, uv = g.attributes.uv;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    const az = Math.atan2(x, -z) / D2R, el = Math.atan2(y, Math.hypot(x, z)) / D2R;
+    // the screen's top edge at this azimuth; past the side edges keep the edge's value so rows extend level, not toward the horizon
+    const top = Math.atan(h / 2 * Math.cos(Math.min(Math.abs(az), W / 2) * D2R) / SCREEN_D) / D2R;
+    const out = Math.abs(el) - top;
+    const v = out > 0 ? 0.5 + Math.sign(el) * (0.5 + out / H) : 0.5 + 0.5 * el / Math.max(top, 1e-3);
+    uv.setXY(i, 0.5 + az / W, v);
+  }
+  g.setAttribute('ouv', uv.clone());
+  packUv(uv, eye);
   return g;
 }
 function rebuild() {
@@ -449,6 +480,10 @@ function rebuild() {
   meshL.geometry.dispose(); meshR.geometry.dispose();
   meshL.geometry = buildGeo(0); meshR.geometry = buildGeo(1);
   const scr = S.proj === 'screen';
+  surL.geometry.dispose(); surR.geometry.dispose();
+  surL.geometry = scr ? buildSurround(0) : new THREE.BufferGeometry(); surR.geometry = scr ? buildSurround(1) : new THREE.BufferGeometry();
+  surL.visible = surR.visible = scr;
+  surL.position.x = IPD / 2; surR.position.x = -IPD / 2;
   meshL.rotation.y = meshR.rotation.y = scr ? 0 : -Math.PI / 2;
   meshL.position.x = scr ? IPD / 2 : 0; meshR.position.x = scr ? -IPD / 2 : 0; // = eyes IPD apart, for the screen only
 }
@@ -861,6 +896,7 @@ function syncUI() {
     for (const b of $(id).children) b.classList.toggle('on', b.dataset.v === S[key]);
   $('swap').checked = S.swap;
   $('fishRow').style.display = S.proj === 'fisheye' ? '' : 'none';
+  $('amb').value = S.amb; $('ambV').textContent = Math.round(S.amb * 100) + '%'; glowShared.amb.value = S.amb;
   $('screenRow').style.display = S.proj === 'screen' ? '' : 'none';
   $('screenDeg').value = S.screenDeg; $('screenDegV').textContent = S.screenDeg + '°';
   $('fishFov').value = S.fishFov; $('fishFovV').textContent = S.fishFov + '°';
@@ -886,6 +922,7 @@ for (const [id, key] of [['proj', 'proj'], ['stereo', 'stereo'], ['depthMode', '
   });
 }
 $('swap').addEventListener('change', e => { S.swap = e.target.checked; save(); rebuild(); });
+$('amb').addEventListener('input', e => { S.amb = parseFloat(e.target.value); save(); syncUI(); });
 $('screenDeg').addEventListener('input', e => { S.screenDeg = parseInt(e.target.value, 10); save(); syncUI(); rebuild(); });
 $('fishFov').addEventListener('input', e => { S.fishFov = parseInt(e.target.value, 10); save(); syncUI(); rebuild(); });
 $('depth').addEventListener('input', e => { S.depth = parseFloat(e.target.value); save(); syncUI(); rebuild(); });
