@@ -67,7 +67,8 @@
 
   <div class="card">
     <div class="row"><span>Projection</span>
-      <div class="seg" id="proj"><button data-v="180">180°</button><button data-v="360">360°</button><button data-v="fisheye">Fisheye</button></div></div>
+      <div class="seg" id="proj"><button data-v="180">180°</button><button data-v="360">360°</button><button data-v="fisheye">Fisheye</button><button data-v="screen">Screen</button></div></div>
+    <div class="row" id="screenRow"><span>Screen size</span><input type="range" id="screenDeg" min="40" max="110" step="5"><span class="val" id="screenDegV"></span></div>
     <div class="row" id="fishRow"><span>Fisheye angle</span><input type="range" id="fishFov" min="160" max="230" step="1"><span class="val" id="fishFovV"></span></div>
     <div class="row"><span>Stereo</span>
       <div class="seg" id="stereo"><button data-v="sbs">Side-by-side</button><button data-v="tb">Top/bottom</button><button data-v="mono">Mono</button></div></div>
@@ -76,7 +77,7 @@
     <div class="row" id="depthRow"><span>3D strength</span><input type="range" id="depth" min="0" max="1" step="0.05"><span class="val" id="depthV"></span></div>
     <div class="hint" id="aiStatus"></div>
     <div class="row"><label class="chk"><input type="checkbox" id="swap"> Swap eyes</label></div>
-    <div class="hint">Filenames tagged like <code>_180_LR</code>, <code>_360_TB</code>, <code>_SBS</code>, <code>_mono</code> set these automatically. With <b>Mono</b> (2D) videos, <b>Simple</b> pushes the lower part and the middle of the picture closer to you; <b>AI depth</b> estimates real depth for each frame on your phone (a one-time ~20–50 MB model download). Strength 0 = flat.</div>
+    <div class="hint">Filenames tagged like <code>_180_LR</code>, <code>_360_TB</code>, <code>_SBS</code>, <code>_mono</code>, <code>_flat</code> set these automatically. Use <b>Screen</b> for normal (non-VR) videos: it shows them on a flat screen in front of you. With <b>Mono</b> (2D) videos, <b>Simple</b> pushes the lower part and the middle of the picture closer to you; <b>AI depth</b> estimates real depth for each frame on your phone (a one-time ~20–50 MB model download). Strength 0 = flat.</div>
   </div>
 
   <div class="card">
@@ -118,7 +119,7 @@ THREE.ColorManagement.enabled = false; // pass video pixels straight through, no
 const $ = id => document.getElementById(id);
 
 // ---------- settings ----------
-const DEFAULTS = { proj: '180', stereo: 'sbs', swap: false, fov: 90, k1: 0.25, sp: 0, fishFov: 190, sharp: 0, depth: 0.5, depthMode: 'fake', dwell: true, menuDir: 'up' };
+const DEFAULTS = { proj: '180', stereo: 'sbs', swap: false, fov: 90, k1: 0.25, sp: 0, fishFov: 190, screenDeg: 70, sharp: 0, depth: 0.5, depthMode: 'fake', dwell: true, menuDir: 'up' };
 let S = { ...DEFAULTS };
 try { Object.assign(S, JSON.parse(localStorage.getItem('cbvr') || '{}')); } catch {}
 const save = () => { try { localStorage.setItem('cbvr', JSON.stringify(S)); } catch {} };
@@ -315,11 +316,29 @@ function aiUpdate() { if (aiWanted() && !AI.running) aiLoop(); }
 video.addEventListener('seeked', () => { AI.reset = true; });
 video.addEventListener('play', aiUpdate);
 
+// ---------- flat virtual screen for normal videos ----------
+const SCREEN_D = 4, IPD = 0.064; // metres: the screen sits 4 m away; each eye's copy is offset so it converges there
+function eyeAspect() { // width/height of one eye's picture (guesses half-width SBS / half-height TB packing)
+  const vw = video.videoWidth || 16, vh = video.videoHeight || 9, full = vw / vh;
+  if (S.stereo === 'sbs') { const a = full / 2; return a < 1.2 ? full : a; }
+  if (S.stereo === 'tb') { const a = full * 2; return a > 2.5 ? full : a; }
+  return full;
+}
+// degrees of view across the picture's u = 0..1 (used to turn a depth shift in degrees into uv)
+const uSpan = () => S.proj === '360' ? 360 : S.proj === '180' ? 180 : S.proj === 'screen' ? S.screenDeg : (S.fishFov || 190);
+
 function buildGeo(eye) {
-  const g = S.proj === '180'
-    ? new THREE.SphereGeometry(100, 96, 64, Math.PI / 2, Math.PI)
-    : new THREE.SphereGeometry(100, 128, 64);
-  g.scale(-1, 1, 1); // view from inside
+  let g;
+  if (S.proj === 'screen') {
+    const w = 2 * SCREEN_D * Math.tan(S.screenDeg / 2 * Math.PI / 180);
+    g = new THREE.PlaneGeometry(w, w / eyeAspect(), 64, 36);
+    g.translate(0, 0, -SCREEN_D);
+  } else {
+    g = S.proj === '180'
+      ? new THREE.SphereGeometry(100, 96, 64, Math.PI / 2, Math.PI)
+      : new THREE.SphereGeometry(100, 128, 64);
+    g.scale(-1, 1, 1); // view from inside
+  }
   const uv = g.attributes.uv;
   if (S.proj === 'fisheye') {
     // equidistant fisheye: angle from straight ahead maps linearly to radius in each eye's square
@@ -335,7 +354,7 @@ function buildGeo(eye) {
   }
   if (S.stereo === 'mono' && S.depth > 0 && S.depthMode !== 'ai') {
     // left eye sees near things shifted right, right eye shifted left (crossed disparity); far stays at zero so eyes never diverge
-    const span = S.proj === '360' ? 360 : S.proj === '180' ? 180 : (S.fishFov || 190); // degrees across u = 0..1
+    const span = uSpan();
     const amp = (eye ? 1 : -1) * S.depth * FAKE_MAX_DEG / span;
     for (let i = 0; i < uv.count; i++) {
       const u = uv.getX(i), v = uv.getY(i);
@@ -357,6 +376,9 @@ function rebuild() {
   setupTextures();
   meshL.geometry.dispose(); meshR.geometry.dispose();
   meshL.geometry = buildGeo(0); meshR.geometry = buildGeo(1);
+  const scr = S.proj === 'screen';
+  meshL.rotation.y = meshR.rotation.y = scr ? 0 : -Math.PI / 2;
+  meshL.position.x = scr ? IPD / 2 : 0; meshR.position.x = scr ? -IPD / 2 : 0; // = eyes IPD apart, for the screen only
 }
 
 const camL = new THREE.PerspectiveCamera(S.fov, 1, 0.1, 1000); camL.layers.set(1);
@@ -564,6 +586,7 @@ const SET = {
   k1:    { step: 0.02,  min: 0,    max: 0.8, name: 'Lens',    fmt: v => v.toFixed(2) },
   sp:    { step: 0.005, min: -0.3, max: 0.3, name: 'Spacing', fmt: v => v.toFixed(3) },
   sharp: { step: 0.05,  min: 0,    max: 1,   name: 'Sharpen', fmt: v => Math.round(v * 100) + '%' },
+  screenDeg: { step: 5, min: 40,  max: 110, name: 'Screen',  fmt: v => v + '°' },
   depth: { step: 0.1,   min: 0,    max: 1,   name: () => S.depthMode === 'ai' ? 'AI 3D' : '2D→3D',   fmt: v => Math.round(v * 100) + '%' },
 };
 const BAR = { x: 56, y: 124, w: 912, h: 28 };
@@ -608,10 +631,11 @@ function act(id, pos) {
   flash = { id, t: performance.now() };
   const d = video.duration || 0;
   const skip = s => { if (d) video.currentTime = Math.max(0, Math.min(d - 0.1, video.currentTime + s)); };
-  const m = /^(fov|k1|sp|sharp|depth)([+-])$/.exec(id);
+  const m = /^(fov|k1|sp|sharp|depth|screenDeg)([+-])$/.exec(id);
   if (m) {
     const c = SET[m[1]]; S[m[1]] = +Math.max(c.min, Math.min(c.max, S[m[1]] + (m[2] === '+' ? c.step : -c.step))).toFixed(4);
     if (m[1] === 'depth') { rebuild(); aiUpdate(); }
+    if (m[1] === 'screenDeg') rebuild();
   }
   else switch (id) {
     case 'timeline': if (d) video.currentTime = pos * d; break;
@@ -622,7 +646,7 @@ function act(id, pos) {
     case 'play': togglePlay(); break;
     case 'recenter': recenter(); replace = true; break;
     case 'swap': S.swap = !S.swap; rebuild(); break;
-    case 'proj': S.proj = cycle(['180', '360', 'fisheye'], S.proj); rebuild(); break;
+    case 'proj': S.proj = cycle(['180', '360', 'fisheye', 'screen'], S.proj); rebuild(); break;
     case 'stereo': S.stereo = cycle(['sbs', 'tb', 'mono'], S.stereo); rebuild(); aiUpdate(); break;
   }
   save(); syncUI();
@@ -664,7 +688,7 @@ function updateMenu(now) {
 
   const fl = flash && now - flash.t < 160 ? flash.id : '';
   const sig = [hov, hov === 'timeline' ? Math.round(hovPos * 400) : -1, Math.floor(video.currentTime), video.paused, fl,
-    S.fov, S.k1, S.sp, S.sharp, S.depth, S.depthMode, S.swap, S.proj, S.stereo, S.dwell, S.menuDir].join();
+    S.fov, S.k1, S.sp, S.sharp, S.depth, S.depthMode, S.screenDeg, S.swap, S.proj, S.stereo, S.dwell, S.menuDir].join();
   if (sig !== panelSig) { panelSig = sig; drawPanel(fl); ptex.needsUpdate = true; }
 }
 
@@ -673,7 +697,7 @@ function btnLabel(id) {
   if (LBL[id]) return LBL[id];
   if (id === 'play') return video.paused ? 'Play' : 'Pause';
   if (id === 'swap') return S.swap ? 'Swap eyes ✓' : 'Swap eyes';
-  if (id === 'proj') return { '180': '180°', '360': '360°', fisheye: 'Fisheye' }[S.proj];
+  if (id === 'proj') return { '180': '180°', '360': '360°', fisheye: 'Fisheye', screen: 'Screen' }[S.proj];
   if (id === 'stereo') return { sbs: 'Side-by-side', tb: 'Top/bottom', mono: 'Mono' }[S.stereo];
   return id.endsWith('+') ? '+' : '−';
 }
@@ -724,7 +748,7 @@ function render() {
   const w = innerWidth, h = innerHeight, pr = renderer.getPixelRatio();
   drawSplit();
   { // AI depth: per-eye shift in uv units (left eye samples to the left → near things move right)
-    const span = S.proj === '360' ? 360 : S.proj === '180' ? 180 : (S.fishFov || 190);
+    const span = uSpan();
     const a = aiActive() ? S.depth * FAKE_MAX_DEG / span : 0;
     ampU[0].value = -a; ampU[1].value = a;
   }
@@ -764,6 +788,8 @@ function syncUI() {
     for (const b of $(id).children) b.classList.toggle('on', b.dataset.v === S[key]);
   $('swap').checked = S.swap;
   $('fishRow').style.display = S.proj === 'fisheye' ? '' : 'none';
+  $('screenRow').style.display = S.proj === 'screen' ? '' : 'none';
+  $('screenDeg').value = S.screenDeg; $('screenDegV').textContent = S.screenDeg + '°';
   $('fishFov').value = S.fishFov; $('fishFovV').textContent = S.fishFov + '°';
   $('fov').value = S.fov; $('fovV').textContent = S.fov + '°';
   $('k1').value = S.k1; $('k1V').textContent = (+S.k1).toFixed(2);
@@ -787,6 +813,7 @@ for (const [id, key] of [['proj', 'proj'], ['stereo', 'stereo'], ['depthMode', '
   });
 }
 $('swap').addEventListener('change', e => { S.swap = e.target.checked; save(); rebuild(); });
+$('screenDeg').addEventListener('input', e => { S.screenDeg = parseInt(e.target.value, 10); save(); syncUI(); rebuild(); });
 $('fishFov').addEventListener('input', e => { S.fishFov = parseInt(e.target.value, 10); save(); syncUI(); rebuild(); });
 $('depth').addEventListener('input', e => { S.depth = parseFloat(e.target.value); save(); syncUI(); rebuild(); });
 $('dwell').addEventListener('change', e => { S.dwell = e.target.checked; save(); });
@@ -804,6 +831,7 @@ function detectFromName(name) {
   }
   else if (t.has('360') || t.has('vr360')) { S.proj = '360'; found = true; }
   else if (t.has('180') || t.has('vr180')) { S.proj = '180'; found = true; }
+  else if (t.has('flat') || t.has('screen')) { S.proj = 'screen'; found = true; }
   if (['tb', 'ou', '3dv', 'overunder', 'topbottom'].some(k => t.has(k))) { S.stereo = 'tb'; found = true; }
   else if (['lr', 'sbs', '3dh', 'sidebyside'].some(k => t.has(k))) { S.stereo = 'sbs'; found = true; }
   else if (t.has('mono') || t.has('2d')) { S.stereo = 'mono'; found = true; }
