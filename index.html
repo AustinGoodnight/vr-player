@@ -68,7 +68,7 @@
   <div class="card">
     <div class="row"><span>Projection</span>
       <div class="seg" id="proj"><button data-v="180">180°</button><button data-v="360">360°</button><button data-v="fisheye">Fisheye</button><button data-v="screen">Screen</button></div></div>
-    <div class="row" id="screenRow"><span>Screen size</span><input type="range" id="screenDeg" min="40" max="110" step="5"><span class="val" id="screenDegV"></span></div>
+    <div class="row" id="screenRow"><span>Screen size</span><input type="range" id="screenDeg" min="40" max="150" step="5"><span class="val" id="screenDegV"></span></div>
     <div class="row" id="fishRow"><span>Fisheye angle</span><input type="range" id="fishFov" min="160" max="230" step="1"><span class="val" id="fishFovV"></span></div>
     <div class="row"><span>Stereo</span>
       <div class="seg" id="stereo"><button data-v="sbs">Side-by-side</button><button data-v="tb">Top/bottom</button><button data-v="mono">Mono</button></div></div>
@@ -207,13 +207,56 @@ const AI = { model: null, loading: null, T: null, backend: '', long: 196, runnin
 const depthTex = new THREE.DataTexture(new Uint8Array(1), 1, 1, THREE.RedFormat, THREE.UnsignedByteType);
 depthTex.minFilter = depthTex.magFilter = THREE.LinearFilter; depthTex.unpackAlignment = 1; depthTex.needsUpdate = true;
 const ampU = [{ value: 0 }, { value: 0 }];
+// ---------- edge glow: past the picture's edge, show the nearby edge colour fading slowly to black ----------
+const GLOW_DEG = 60; // how far (degrees) the fade runs before reaching black
+const glowEyes = [0, 1].map(() => {
+  const c = document.createElement('canvas'); c.width = 16; c.height = 9;
+  const t = new THREE.CanvasTexture(c); t.minFilter = t.magFilter = THREE.LinearFilter; t.generateMipmaps = false;
+  return { c, ctx: c.getContext('2d', { alpha: false }), t };
+});
+const glowU = [{ value: glowEyes[0].t }, { value: glowEyes[1].t }];
+const glowShared = { glowDeg: { value: new THREE.Vector2(180, 180) }, glowLen: { value: GLOW_DEG }, glowRound: { value: 0 } };
+let glowT = -1, glowAt = 0;
+function updateGlow(now) { // tiny per-eye copies of the frame: their bilinear upscale gives soft edge colours
+  if (video.readyState < 2 || (video.currentTime === glowT && !needDraw) || now - glowAt < 66) return;
+  glowT = video.currentTime; glowAt = now;
+  const vw = video.videoWidth, vh = video.videoHeight, n = S.stereo === 'mono' ? 1 : 2;
+  for (let i = 0; i < n; i++) {
+    const src = S.swap ? 1 - i : i;
+    const r = S.stereo === 'sbs' ? [src * vw / 2, 0, vw / 2, vh] : S.stereo === 'tb' ? [0, src * vh / 2, vw, vh / 2] : [0, 0, vw, vh];
+    const G = glowEyes[i], gh = Math.max(4, Math.min(32, Math.round(16 * r[3] / r[2])));
+    if (G.c.height !== gh) { G.c.height = gh; G.t.dispose(); }
+    G.ctx.drawImage(video, r[0], r[1], r[2], r[3], 0, 0, 16, gh);
+    G.t.needsUpdate = true;
+  }
+  glowU[1].value = n === 1 ? glowEyes[0].t : glowEyes[1].t;
+}
+
 [matL, matR].forEach((m, eye) => {
-  m.onBeforeCompile = sh => { // sample the video at a uv shifted sideways by this eye's amount × depth (1 = near)
-    sh.uniforms.depthMap = { value: depthTex }; sh.uniforms.depthAmp = ampU[eye];
+  m.onBeforeCompile = sh => {
+    sh.uniforms.depthMap = { value: depthTex }; sh.uniforms.depthAmp = ampU[eye]; sh.uniforms.glowMap = glowU[eye];
+    Object.assign(sh.uniforms, glowShared);
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <uv_pars_vertex>', '#include <uv_pars_vertex>\nattribute vec2 ouv; varying vec2 vOuv;')
+      .replace('#include <uv_vertex>', '#include <uv_vertex>\nvOuv = ouv;');
+    // vOuv: this eye's picture coords, 0..1 inside the video, beyond that outside it
     sh.fragmentShader = sh.fragmentShader
-      .replace('#include <map_pars_fragment>', '#include <map_pars_fragment>\nuniform sampler2D depthMap; uniform float depthAmp;')
-      .replace('#include <map_fragment>', 'vec2 dUv = vMapUv; dUv.x += depthAmp * texture2D(depthMap, vMapUv).r;\n'
-        + THREE.ShaderChunk.map_fragment.replace('texture2D( map, vMapUv )', 'texture2D( map, dUv )'));
+      .replace('#include <map_pars_fragment>', '#include <map_pars_fragment>\nuniform sampler2D depthMap, glowMap; uniform float depthAmp, glowLen, glowRound; uniform vec2 glowDeg; varying vec2 vOuv;')
+      .replace('#include <map_fragment>', `
+        vec2 gC; float gD;
+        if (glowRound > 0.5) { vec2 c = vOuv - 0.5; float r = length(c); gC = 0.5 + c * (min(r, 0.499) / max(r, 1e-5)); gD = max(0.0, r - 0.5) * glowDeg.x; }
+        else { gC = clamp(vOuv, 0.0, 1.0); gD = length((vOuv - gC) * glowDeg); }
+        if (gD > 0.0) {
+          float f = 1.0 - smoothstep(0.0, glowLen, gD);
+          float k = 0.03 + 0.22 * min(1.0, gD / glowLen); // blur more the further out we are
+          vec3 gc = vec3(0.0);
+          for (int i = -2; i <= 2; i++) for (int j = -2; j <= 2; j++)
+            gc += texture2D(glowMap, clamp(gC + vec2(float(i), float(j)) * k * 0.5, 0.0, 1.0)).rgb;
+          diffuseColor = vec4(gc / 25.0 * f, 1.0);
+        } else {
+          vec2 dUv = vMapUv; dUv.x += depthAmp * texture2D(depthMap, vMapUv).r; // AI depth: shift by this eye's amount × depth (1 = near)
+          ${THREE.ShaderChunk.map_fragment.replace('texture2D( map, vMapUv )', 'texture2D( map, dUv )')}
+        }`);
   };
 });
 const aiWanted = () => S.stereo === 'mono' && S.depthMode === 'ai' && S.depth > 0 && !!video.src;
@@ -329,16 +372,25 @@ const uSpan = () => S.proj === '360' ? 360 : S.proj === '180' ? 180 : S.proj ===
 
 function buildGeo(eye) {
   let g;
+  const D2R = Math.PI / 180;
   if (S.proj === 'screen') {
-    const w = 2 * SCREEN_D * Math.tan(S.screenDeg / 2 * Math.PI / 180);
-    g = new THREE.PlaneGeometry(w, w / eyeAspect(), 64, 36);
+    // a wide flat surround (±84° × ±80°), with vertices spaced evenly by angle; the picture is the middle w × h of it
+    const w = 2 * SCREEN_D * Math.tan(S.screenDeg / 2 * D2R), h = w / eyeAspect();
+    g = new THREE.PlaneGeometry(2, 2, 168, 100);
+    const pos = g.attributes.position, uv0 = g.attributes.uv;
+    for (let i = 0; i < pos.count; i++) {
+      const x = SCREEN_D * Math.tan(pos.getX(i) * 84 * D2R), y = SCREEN_D * Math.tan(pos.getY(i) * 80 * D2R);
+      pos.setXY(i, x, y); uv0.setXY(i, x / w + 0.5, y / h + 0.5);
+    }
     g.translate(0, 0, -SCREEN_D);
+    glowShared.glowDeg.value.set(S.screenDeg, 2 * Math.atan(h / 2 / SCREEN_D) / D2R);
   } else {
-    g = S.proj === '180'
-      ? new THREE.SphereGeometry(100, 96, 64, Math.PI / 2, Math.PI)
-      : new THREE.SphereGeometry(100, 128, 64);
+    g = new THREE.SphereGeometry(100, S.proj === '360' ? 128 : 192, 64); // 180 also gets a full sphere: the back half is glow
     g.scale(-1, 1, 1); // view from inside
+    if (S.proj === '180') { const uv0 = g.attributes.uv; for (let i = 0; i < uv0.count; i++) uv0.setX(i, (uv0.getX(i) - 0.25) * 2); }
+    glowShared.glowDeg.value.set(S.proj === 'fisheye' ? (S.fishFov || 190) : uSpan(), 180);
   }
+  glowShared.glowRound.value = S.proj === 'fisheye' ? 1 : 0;
   const uv = g.attributes.uv;
   if (S.proj === 'fisheye') {
     // equidistant fisheye: angle from straight ahead maps linearly to radius in each eye's square
@@ -347,22 +399,22 @@ function buildGeo(eye) {
       const dx = -pos.getZ(i), dy = pos.getY(i), dz = pos.getX(i); // world direction after the mesh's -90° Y rotation
       const len = Math.hypot(dx, dy, dz);
       const theta = Math.acos(Math.max(-1, Math.min(1, -dz / len)));
-      if (theta > half) { uv.setXY(i, 0, 0); continue; } // outside the lens circle → black corner
       const rho = Math.hypot(dx, dy) || 1, r = 0.5 * theta / half;
       uv.setXY(i, 0.5 + r * dx / rho, 0.5 + r * dy / rho);
     }
   }
+  const ouv = uv.clone(); // unshifted, unpacked picture coords for the edge glow
   if (S.stereo === 'mono' && S.depth > 0 && S.depthMode !== 'ai') {
     // left eye sees near things shifted right, right eye shifted left (crossed disparity); far stays at zero so eyes never diverge
     const span = uSpan();
     const amp = (eye ? 1 : -1) * S.depth * FAKE_MAX_DEG / span;
     for (let i = 0; i < uv.count; i++) {
       const u = uv.getX(i), v = uv.getY(i);
-      if (S.proj === 'fisheye' && u === 0 && v === 0) continue; // outside the lens circle
-      uv.setX(i, u + amp * fakeDepth(u, v));
+      uv.setX(i, u + amp * fakeDepth(Math.max(0, Math.min(1, u)), Math.max(0, Math.min(1, v))));
     }
   }
   const e = S.swap ? 1 - eye : eye; // 0 = left eye
+  g.setAttribute('ouv', ouv);
   if (!split) for (let i = 0; i < uv.count; i++) { // in split mode each eye already has its own cropped texture
     let u = uv.getX(i), v = uv.getY(i);
     if (S.stereo === 'sbs') u = u * 0.5 + (e ? 0.5 : 0);
@@ -373,7 +425,7 @@ function buildGeo(eye) {
   return g;
 }
 function rebuild() {
-  setupTextures();
+  setupTextures(); glowT = -1; glowAt = 0;
   meshL.geometry.dispose(); meshR.geometry.dispose();
   meshL.geometry = buildGeo(0); meshR.geometry = buildGeo(1);
   const scr = S.proj === 'screen';
@@ -586,7 +638,7 @@ const SET = {
   k1:    { step: 0.02,  min: 0,    max: 0.8, name: 'Lens',    fmt: v => v.toFixed(2) },
   sp:    { step: 0.005, min: -0.3, max: 0.3, name: 'Spacing', fmt: v => v.toFixed(3) },
   sharp: { step: 0.05,  min: 0,    max: 1,   name: 'Sharpen', fmt: v => Math.round(v * 100) + '%' },
-  screenDeg: { step: 5, min: 40,  max: 110, name: 'Screen',  fmt: v => v + '°' },
+  screenDeg: { step: 5, min: 40,  max: 150, name: 'Screen',  fmt: v => v + '°' },
   depth: { step: 0.1,   min: 0,    max: 1,   name: () => S.depthMode === 'ai' ? 'AI 3D' : '2D→3D',   fmt: v => Math.round(v * 100) + '%' },
 };
 const BAR = { x: 56, y: 124, w: 912, h: 28 };
@@ -747,6 +799,7 @@ function postPass(rt, shift, k1, aspect) { // lens pre-warp + sharpening, rt →
 function render() {
   const w = innerWidth, h = innerHeight, pr = renderer.getPixelRatio();
   drawSplit();
+  updateGlow(performance.now());
   { // AI depth: per-eye shift in uv units (left eye samples to the left → near things move right)
     const span = uSpan();
     const a = aiActive() ? S.depth * FAKE_MAX_DEG / span : 0;
