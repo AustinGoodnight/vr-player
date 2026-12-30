@@ -81,6 +81,8 @@
   </div>
 
   <div class="card">
+    <div class="row"><span>Horizon</span><input type="range" id="horizon" min="-30" max="30" step="1"><span class="val" id="horizonV"></span></div>
+    <div class="hint" style="margin-top:0">Tilts the video when its horizon doesn't match real life. If the horizon sits too high, go negative to lower it.</div>
     <div class="row"><span>Surround light</span><input type="range" id="amb" min="0" max="1" step="0.05"><span class="val" id="ambV"></span></div>
     <div class="hint" style="margin-top:0">Past the video's edge, the edge pixels stretch outward, blur, and settle on the video's average colour at this brightness (0 = fade to black).</div>
     <div class="row"><span>Sharpening</span><input type="range" id="sharp" min="0" max="1" step="0.05"><span class="val" id="sharpV"></span></div>
@@ -121,7 +123,7 @@ THREE.ColorManagement.enabled = false; // pass video pixels straight through, no
 const $ = id => document.getElementById(id);
 
 // ---------- settings ----------
-const DEFAULTS = { proj: '180', stereo: 'sbs', swap: false, fov: 90, k1: 0.25, sp: 0, fishFov: 190, screenDeg: 70, amb: 0.4, sharp: 0, depth: 0.5, depthMode: 'fake', dwell: true, menuDir: 'up' };
+const DEFAULTS = { proj: '180', stereo: 'sbs', swap: false, fov: 90, k1: 0.25, sp: 0, fishFov: 190, screenDeg: 70, amb: 0.4, horizon: 0, sharp: 0, depth: 0.5, depthMode: 'fake', dwell: true, menuDir: 'up' };
 let S = { ...DEFAULTS };
 try { Object.assign(S, JSON.parse(localStorage.getItem('cbvr') || '{}')); } catch {}
 const save = () => { try { localStorage.setItem('cbvr', JSON.stringify(S)); } catch {} };
@@ -189,11 +191,12 @@ video.addEventListener('seeked', () => { needDraw = true; });
 video.addEventListener('loadeddata', () => { needDraw = true; });
 meshL.layers.set(1); meshR.layers.set(2);
 meshL.rotation.y = meshR.rotation.y = -Math.PI / 2; // put the image center straight ahead (-Z)
-scene.add(meshL, meshR);
+// everything that belongs to the video; tilted up/down by the Horizon setting (the in-VR menu stays put)
+const content = new THREE.Group(); content.add(meshL, meshR); scene.add(content);
 // Screen mode's surround (glow all around the screen), drawn before the screen with the same per-eye materials
 const surL = new THREE.Mesh(new THREE.BufferGeometry(), matL), surR = new THREE.Mesh(new THREE.BufferGeometry(), matR);
 surL.layers.set(1); surR.layers.set(2); surL.renderOrder = surR.renderOrder = -1; surL.frustumCulled = surR.frustumCulled = false;
-scene.add(surL, surR);
+content.add(surL, surR);
 
 // ---------- fake 3D for mono video: a fixed depth guess, turned into a horizontal shift between the eyes ----------
 const FAKE_MAX_DEG = 1.2; // per-eye shift at full depth and the nearest point (both eyes together: 2.4°)
@@ -459,12 +462,13 @@ function packUv(uv, eye) { // eye picture coords → coords in the (possibly sid
 function buildSurround(eye) {
   const D2R = Math.PI / 180, W = S.screenDeg, w = 2 * SCREEN_D * Math.tan(W / 2 * D2R), h = w / eyeAspect();
   const H = 2 * Math.atan(h / 2 / SCREEN_D) / D2R;
-  const g = new THREE.SphereGeometry(SCREEN_D, 128, 64);
+  const g = new THREE.SphereGeometry(SCREEN_D, 128, 64, Math.PI / 2); // seam directly behind you
   g.scale(-1, 1, 1);
   const pos = g.attributes.position, uv = g.attributes.uv;
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
-    const az = Math.atan2(x, -z) / D2R, el = Math.atan2(y, Math.hypot(x, z)) / D2R;
+    const az = Math.round(uv.getX(i) * 128) / 128 * 360 - 180, el = // from the grid column, so ±180° never meet inside a triangle
+      Math.atan2(y, Math.hypot(x, z)) / D2R;
     // the screen's top edge at this azimuth; past the side edges keep the edge's value so rows extend level, not toward the horizon
     const top = Math.atan(h / 2 * Math.cos(Math.min(Math.abs(az), W / 2) * D2R) / SCREEN_D) / D2R;
     const out = Math.abs(el) - top;
@@ -668,7 +672,7 @@ function togglePlay() {
 }
 
 // ---------- in-VR look-up menu (gaze pointer; select by tap or by holding your gaze) ----------
-const PW = 1024, PH = 800, PANEL_W = 2.4, PANEL_H = PANEL_W * PH / PW, PANEL_D = 3;
+const PW = 1024, PH = 896, PANEL_W = 2.4, PANEL_H = PANEL_W * PH / PW, PANEL_D = 3;
 // degrees toward the menu side: open past `open`, close back inside `close`, panel centered at `center`
 const MENU_ANG = { vert: { open: 50, close: 38, center: 62 }, side: { open: 65, close: 50, center: 80 } };
 const isSide = () => S.menuDir === 'left' || S.menuDir === 'right';
@@ -688,6 +692,7 @@ for (const o of [panel, retDot, retRing]) { o.layers.set(1); o.layers.enable(2);
 panel.visible = reticle.visible = false;
 scene.add(panel, reticle);
 
+const signedDeg = v => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v) + '°';
 const SET = {
   fov:   { step: 2,     min: 50,   max: 120, name: 'FOV',     fmt: v => v + '°' },
   k1:    { step: 0.02,  min: 0,    max: 0.8, name: 'Lens',    fmt: v => v.toFixed(2) },
@@ -695,6 +700,7 @@ const SET = {
   sharp: { step: 0.05,  min: 0,    max: 1,   name: 'Sharpen', fmt: v => Math.round(v * 100) + '%' },
   screenDeg: { step: 5, min: 40,  max: 150, name: 'Screen',  fmt: v => v + '°' },
   depth: { step: 0.1,   min: 0,    max: 1,   name: () => S.depthMode === 'ai' ? 'AI 3D' : '2D→3D',   fmt: v => Math.round(v * 100) + '%' },
+  horizon: { step: 1,   min: -30,  max: 30,  name: 'Horizon', fmt: signedDeg },
 };
 const BAR = { x: 56, y: 124, w: 912, h: 28 };
 const RECTS = [{ id: 'timeline', x: 40, y: 96, w: 944, h: 84 }];
@@ -703,7 +709,7 @@ Object.keys(SET).forEach((k, i) => {
   const x = 56 + (i % 2) * 464, y = 314 + (i >> 1) * 96;
   RECTS.push({ id: k + '-', x: x + 168, y, w: 80, h: 80, key: k, lx: x }, { id: k + '+', x: x + 368, y, w: 80, h: 80, key: k });
 });
-['recenter', 'swap', 'proj', 'stereo'].forEach((id, i) => RECTS.push({ id, x: 56 + i * 232, y: 622, w: 216, h: 84 }));
+['recenter', 'swap', 'proj', 'stereo'].forEach((id, i) => RECTS.push({ id, x: 56 + i * 232, y: 718, w: 216, h: 84 }));
 const REPEAT = new Set(['b30', 'b10', 'f10', 'f30', ...Object.keys(SET).flatMap(k => [k + '-', k + '+'])]);
 const LBL = { b30: '−30s', b10: '−10s', f10: '+10s', f30: '+30s', recenter: 'Recenter' };
 
@@ -738,7 +744,7 @@ function act(id, pos) {
   flash = { id, t: performance.now() };
   const d = video.duration || 0;
   const skip = s => { if (d) video.currentTime = Math.max(0, Math.min(d - 0.1, video.currentTime + s)); };
-  const m = /^(fov|k1|sp|sharp|depth|screenDeg)([+-])$/.exec(id);
+  const m = /^(fov|k1|sp|sharp|depth|screenDeg|horizon)([+-])$/.exec(id);
   if (m) {
     const c = SET[m[1]]; S[m[1]] = +Math.max(c.min, Math.min(c.max, S[m[1]] + (m[2] === '+' ? c.step : -c.step))).toFixed(4);
     if (m[1] === 'depth') { rebuild(); aiUpdate(); }
@@ -795,7 +801,7 @@ function updateMenu(now) {
 
   const fl = flash && now - flash.t < 160 ? flash.id : '';
   const sig = [hov, hov === 'timeline' ? Math.round(hovPos * 400) : -1, Math.floor(video.currentTime), video.paused, fl,
-    S.fov, S.k1, S.sp, S.sharp, S.depth, S.depthMode, S.screenDeg, S.swap, S.proj, S.stereo, S.dwell, S.menuDir].join();
+    S.fov, S.k1, S.sp, S.sharp, S.depth, S.depthMode, S.screenDeg, S.horizon, S.swap, S.proj, S.stereo, S.dwell, S.menuDir].join();
   if (sig !== panelSig) { panelSig = sig; drawPanel(fl); ptex.needsUpdate = true; }
 }
 
@@ -836,7 +842,7 @@ function drawPanel(fl) {
     }
   }
   g.font = `28px ${F}`; g.fillStyle = '#8a8a8a'; g.textAlign = 'center';
-  g.fillText((S.dwell ? 'Tap, or hold your gaze, to select' : 'Tap to select') + ` · ${CLOSE_WORD[S.menuDir]} to close`, PW / 2, 758);
+  g.fillText((S.dwell ? 'Tap, or hold your gaze, to select' : 'Tap to select') + ` · ${CLOSE_WORD[S.menuDir]} to close`, PW / 2, 854);
 }
 
 // ---------- render loop ----------
@@ -896,6 +902,8 @@ function syncUI() {
     for (const b of $(id).children) b.classList.toggle('on', b.dataset.v === S[key]);
   $('swap').checked = S.swap;
   $('fishRow').style.display = S.proj === 'fisheye' ? '' : 'none';
+  $('horizon').value = S.horizon; $('horizonV').textContent = signedDeg(S.horizon);
+  content.rotation.x = S.horizon * Math.PI / 180; // + raises the picture ahead of you, − lowers it
   $('amb').value = S.amb; $('ambV').textContent = Math.round(S.amb * 100) + '%'; glowShared.amb.value = S.amb;
   $('screenRow').style.display = S.proj === 'screen' ? '' : 'none';
   $('screenDeg').value = S.screenDeg; $('screenDegV').textContent = S.screenDeg + '°';
@@ -922,6 +930,7 @@ for (const [id, key] of [['proj', 'proj'], ['stereo', 'stereo'], ['depthMode', '
   });
 }
 $('swap').addEventListener('change', e => { S.swap = e.target.checked; save(); rebuild(); });
+$('horizon').addEventListener('input', e => { S.horizon = parseInt(e.target.value, 10); save(); syncUI(); });
 $('amb').addEventListener('input', e => { S.amb = parseFloat(e.target.value); save(); syncUI(); });
 $('screenDeg').addEventListener('input', e => { S.screenDeg = parseInt(e.target.value, 10); save(); syncUI(); rebuild(); });
 $('fishFov').addEventListener('input', e => { S.fishFov = parseInt(e.target.value, 10); save(); syncUI(); rebuild(); });
